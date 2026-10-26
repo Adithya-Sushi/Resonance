@@ -1,5 +1,9 @@
 import type { Document } from "mongodb";
 import { collection, cypher } from "./db.js";
+import {
+  playableSongFilter,
+  playableSessionStages,
+} from "./song-availability.js";
 export const aggregateNames: Record<string, string> = {
   A1: "Top songs",
   A2: "Personal listening summary",
@@ -36,29 +40,25 @@ export function pipelines(
   const p: Record<string, Document[]> = {
     A1: [
       period,
+      ...playableSessionStages(),
       qualify,
       { $match: { qualified: true } },
       {
         $group: {
           _id: "$songId",
+          name: { $first: "$song.title" },
           plays: { $sum: 1 },
           listeners: { $addToSet: "$userId" },
         },
       },
       { $set: { listeners: { $size: "$listeners" } } },
-      names("songs", "_id", "songId", "song"),
-      {
-        $set: {
-          name: { $ifNull: [{ $first: "$song.title" }, "Unavailable song"] },
-        },
-      },
-      { $unset: "song" },
       { $sort: { plays: -1, _id: 1 } },
       { $limit: 50 },
     ],
     A2: [
       period,
       { $match: { userId } },
+      ...playableSessionStages(),
       qualify,
       {
         $group: {
@@ -73,8 +73,7 @@ export function pipelines(
     ],
     A3: [
       period,
-      names("songs", "songId", "songId", "song"),
-      { $unwind: "$song" },
+      ...playableSessionStages(),
       {
         $set: {
           seconds: { $divide: ["$playedSeconds", { $size: "$song.genreIds" }] },
@@ -100,6 +99,7 @@ export function pipelines(
     A4: [
       period,
       { $match: { "context.type": "playlist" } },
+      ...playableSessionStages(),
       {
         $group: {
           _id: "$context.playlistId",
@@ -119,6 +119,7 @@ export function pipelines(
       { $sort: { sessions: -1 } },
     ],
     A5: [
+      { $match: playableSongFilter },
       { $unwind: "$artistCredits" },
       {
         $group: {
@@ -135,6 +136,7 @@ export function pipelines(
     ],
     A6: [
       period,
+      ...playableSessionStages(),
       qualify,
       { $match: { qualified: true } },
       {
@@ -169,7 +171,8 @@ export async function aggregate(
     id,
     name: aggregateNames[id],
     calculatedAt: new Date(),
-    scope: "Application listening activity; UTC session-start attribution",
+    scope:
+      "Active playable catalog only; includes demo history; UTC session-start attribution",
     rows: await collection(id === "A5" ? "songs" : "playback_sessions")
       .aggregate(pipeline)
       .toArray(),
@@ -179,52 +182,52 @@ export const queries: Record<string, { name: string; query: string }> = {
   C1: {
     name: "Recent distinct songs",
     query:
-      "MATCH (:User {userId:$userId})-[l:LISTENED_TO]->(s:Song) RETURN s.songId AS songId,l.lastPlayedAt AS lastPlayedAt ORDER BY lastPlayedAt DESC LIMIT 50",
+      'MATCH (:User {userId:$userId})-[l:LISTENED_TO]->(s:Song {status:"active"}) WHERE s.songId IN $songIds RETURN s.songId AS songId,l.lastPlayedAt AS lastPlayedAt ORDER BY lastPlayedAt DESC LIMIT 50',
   },
   C2: {
     name: "Most-listened artists (full credit)",
     query:
-      "MATCH (:User {userId:$userId})-[l:LISTENED_TO]->(:Song)-[:PERFORMED_BY]->(a:Artist) RETURN a.artistId AS artistId,a.name AS name,sum(l.totalSeconds) AS seconds ORDER BY seconds DESC LIMIT 50",
+      'MATCH (:User {userId:$userId})-[l:LISTENED_TO]->(s:Song {status:"active"})-[:PERFORMED_BY]->(a:Artist) WHERE s.songId IN $songIds RETURN a.artistId AS artistId,a.name AS name,sum(l.totalSeconds) AS seconds ORDER BY seconds DESC LIMIT 50',
   },
   C3: {
     name: "Discover followed artists",
     query:
-      'MATCH (u:User {userId:$userId})-[:FOLLOWS]->(:Artist)<-[:PERFORMED_BY]-(s:Song {status:"active"}) WHERE NOT EXISTS { MATCH (u)-[l:LISTENED_TO]->(s) WHERE l.playCount>0 } RETURN DISTINCT s.songId AS songId ORDER BY songId LIMIT 50',
+      'MATCH (u:User {userId:$userId})-[:FOLLOWS]->(:Artist)<-[:PERFORMED_BY]-(s:Song {status:"active"}) WHERE s.songId IN $songIds AND NOT EXISTS { MATCH (u)-[l:LISTENED_TO]->(s) WHERE l.playCount>0 } RETURN DISTINCT s.songId AS songId ORDER BY songId LIMIT 50',
   },
   C4: {
     name: "Jaccard listener overlap",
     query:
-      'MATCH (u:User {userId:$userId})-[a:LISTENED_TO]->(s:Song {status:"active"})<-[b:LISTENED_TO]-(v:User) WHERE a.affinity>0 AND b.affinity>0 AND u<>v WITH u,v,count(DISTINCT s) AS shared WHERE shared>=2 MATCH (u)-[x:LISTENED_TO]->(us:Song {status:"active"}) WHERE x.affinity>0 WITH u,v,shared,count(DISTINCT us) AS uc MATCH (v)-[y:LISTENED_TO]->(vs:Song {status:"active"}) WHERE y.affinity>0 WITH v,shared,uc,count(DISTINCT vs) AS vc RETURN v.userId AS userId,shared,toFloat(shared)/(uc+vc-shared) AS score ORDER BY score DESC,userId LIMIT 10',
+      'MATCH (u:User {userId:$userId})-[a:LISTENED_TO]->(s:Song {status:"active"})<-[b:LISTENED_TO]-(v:User) WHERE s.songId IN $songIds AND a.affinity>0 AND b.affinity>0 AND u<>v WITH u,v,count(DISTINCT s) AS shared WHERE shared>=2 MATCH (u)-[x:LISTENED_TO]->(us:Song {status:"active"}) WHERE us.songId IN $songIds AND x.affinity>0 WITH u,v,shared,count(DISTINCT us) AS uc MATCH (v)-[y:LISTENED_TO]->(vs:Song {status:"active"}) WHERE vs.songId IN $songIds AND y.affinity>0 WITH v,shared,uc,count(DISTINCT vs) AS vc RETURN v.userId AS userId,shared,toFloat(shared)/(uc+vc-shared) AS score ORDER BY score DESC,userId LIMIT 10',
   },
   C5: {
     name: "Similar listeners recommend",
     query:
-      'UNWIND $neighbors AS neighbor MATCH (:User {userId:neighbor.userId})-[l:LISTENED_TO]->(s:Song {status:"active"}) WHERE l.affinity>0 AND NOT EXISTS { MATCH (:User {userId:$userId})-[own:LISTENED_TO]->(s) WHERE own.playCount>0 } RETURN s.songId AS songId,sum(neighbor.score*l.affinity) AS score ORDER BY score DESC,songId LIMIT 50',
+      'UNWIND $neighbors AS neighbor MATCH (:User {userId:neighbor.userId})-[l:LISTENED_TO]->(s:Song {status:"active"}) WHERE s.songId IN $songIds AND l.affinity>0 AND NOT EXISTS { MATCH (:User {userId:$userId})-[own:LISTENED_TO]->(s) WHERE own.playCount>0 } RETURN s.songId AS songId,sum(neighbor.score*l.affinity) AS score ORDER BY score DESC,songId LIMIT 50',
   },
   C6: {
     name: "Shared listening genres",
     query:
-      'MATCH (:User {userId:$userId})-[l:LISTENED_TO]->(:Song)-[:IN_GENRE]->(g:Genre)<-[:IN_GENRE]-(s:Song {status:"active"}) WHERE l.affinity>0 RETURN s.songId AS songId,count(DISTINCT g) AS sharedGenres ORDER BY sharedGenres DESC,songId LIMIT 50',
+      'MATCH (:User {userId:$userId})-[l:LISTENED_TO]->(heard:Song {status:"active"})-[:IN_GENRE]->(g:Genre)<-[:IN_GENRE]-(s:Song {status:"active"}) WHERE heard.songId IN $songIds AND s.songId IN $songIds AND l.affinity>0 RETURN s.songId AS songId,count(DISTINCT g) AS sharedGenres ORDER BY sharedGenres DESC,songId LIMIT 50',
   },
   C7: {
     name: "Public playlist overlap",
     query:
-      "MATCH (p:Playlist {playlistId:$playlistId})-[:CONTAINS]->(s:Song)<-[:CONTAINS]-(q:Playlist) WHERE p<>q WITH p,q,count(DISTINCT s) AS shared MATCH (p)-[:CONTAINS]->(a:Song) WITH p,q,shared,count(DISTINCT a) AS pc MATCH (q)-[:CONTAINS]->(b:Song) WITH q,shared,pc,count(DISTINCT b) AS qc RETURN q.playlistId AS playlistId,shared,toFloat(shared)/(pc+qc-shared) AS score ORDER BY score DESC,playlistId LIMIT 50",
+      'MATCH (p:Playlist {playlistId:$playlistId})-[:CONTAINS]->(s:Song {status:"active"})<-[:CONTAINS]-(q:Playlist) WHERE s.songId IN $songIds AND p<>q WITH p,q,count(DISTINCT s) AS shared MATCH (p)-[:CONTAINS]->(a:Song {status:"active"}) WHERE a.songId IN $songIds WITH p,q,shared,count(DISTINCT a) AS pc MATCH (q)-[:CONTAINS]->(b:Song {status:"active"}) WHERE b.songId IN $songIds WITH q,shared,pc,count(DISTINCT b) AS qc RETURN q.playlistId AS playlistId,shared,toFloat(shared)/(pc+qc-shared) AS score ORDER BY score DESC,playlistId LIMIT 50',
   },
   C8: {
     name: "Artist paths (up to four hops)",
     query:
-      "MATCH p=(a:Artist {artistId:$artistId})-[:PERFORMED_BY|IN_GENRE*1..4]-(b:Artist {artistId:$otherArtistId}) WHERE a<>b RETURN [n IN nodes(p) | coalesce(n.artistId,n.songId,n.genreId)] AS path LIMIT 10",
+      'MATCH p=(a:Artist {artistId:$artistId})-[:PERFORMED_BY|IN_GENRE*1..4]-(b:Artist {artistId:$otherArtistId}) WHERE a<>b AND all(n IN nodes(p) WHERE NOT n:Song OR (n.status="active" AND n.songId IN $songIds)) RETURN [n IN nodes(p) | coalesce(n.artistId,n.songId,n.genreId)] AS path LIMIT 10',
   },
   C9: {
     name: "Recent seven-day popularity",
     query:
-      'MATCH (:User)-[l:LISTENED_TO]->(s:Song {status:"active"}) RETURN s.songId AS songId,sum(l.recentPlayCount) AS plays ORDER BY plays DESC,songId LIMIT 50',
+      'MATCH (:User)-[l:LISTENED_TO]->(s:Song {status:"active"}) WHERE s.songId IN $songIds RETURN s.songId AS songId,sum(l.recentPlayCount) AS plays ORDER BY plays DESC,songId LIMIT 50',
   },
   C10: {
     name: "Preferred genre discovery",
     query:
-      'MATCH (s:Song {status:"active"})-[:IN_GENRE]->(g:Genre) WHERE g.genreId IN $genreIds RETURN s.songId AS songId,count(DISTINCT g) AS matchedGenres ORDER BY matchedGenres DESC,songId LIMIT 50',
+      'MATCH (s:Song {status:"active"})-[:IN_GENRE]->(g:Genre) WHERE s.songId IN $songIds AND g.genreId IN $genreIds RETURN s.songId AS songId,count(DISTINCT g) AS matchedGenres ORDER BY matchedGenres DESC,songId LIMIT 50',
   },
 };
 export function plain(value: any): any {
@@ -240,7 +243,12 @@ export function plain(value: any): any {
 export async function queryGraph(id: string, params: Record<string, any>) {
   const q = queries[id];
   if (!q) throw new Error("Unknown query");
-  if (id === "C5")
+  const songs = await collection("songs")
+    .find(playableSongFilter)
+    .project({ songId: 1, _id: 0 })
+    .toArray();
+  params = { ...params, songIds: songs.map((s) => s.songId) };
+  if (id === "C5" && !params.neighbors)
     params = {
       ...params,
       neighbors: plain(await cypher(queries.C4.query, params)),

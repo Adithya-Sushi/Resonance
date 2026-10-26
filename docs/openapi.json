@@ -2499,6 +2499,33 @@
           }
         }
       }
+    },
+    "/songs/availability": {
+      "get": {
+        "summary": "IDs of all active non-fixture songs for player queue validation",
+        "responses": {
+          "200": {
+            "description": "Current playable catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["songIds"],
+                  "properties": {
+                    "songIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "format": "uuid"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

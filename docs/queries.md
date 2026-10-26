@@ -2,6 +2,8 @@
 
 Executable pipelines and Cypher live in `apps/api/src/analytics.ts`. The admin Analytics tab exposes all query IDs. Dates use a half-open `[from,to)` interval in UTC, based on session start. Responses include calculation timestamps. `npm run test:integration` executes every query against real databases.
 
+All reports use the current active, non-fixture song catalog. MongoDB pipelines filter before grouping or pagination; graph queries also check current MongoDB song IDs before ranking or calculating totals, even while a graph refresh is pending. Cached GDS results are hidden if their song population no longer matches the current catalog.
+
 | ID | Output and definition |
 | --- | --- |
 | A1 | Top songs: qualified finalized plays and distinct qualified listeners in the period. |

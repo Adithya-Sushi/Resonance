@@ -684,6 +684,7 @@ function PlaylistPage() {
       <div className="action-line">
         <button
           className="button primary"
+          disabled={!p.data.tracks.length}
           onClick={() =>
             player.play(
               p.data.tracks

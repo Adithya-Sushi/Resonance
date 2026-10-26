@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ClientSession, Document } from "mongodb";
 import { collection, transaction, outbox, domainIds } from "./db.js";
 import { assert } from "./errors.js";
+import { playableSongFilter } from "./song-availability.js";
 import {
   artistInput,
   albumInput,
@@ -17,7 +18,13 @@ export async function refs(
 ) {
   assert(new Set(ids).size === ids.length, 400, "Duplicate references");
   const rows = await collection(name)
-    .find({ [id]: { $in: ids }, status: "active" }, { session })
+    .find(
+      {
+        [id]: { $in: ids },
+        ...(name === "songs" ? playableSongFilter : { status: "active" }),
+      },
+      { session },
+    )
     .toArray();
   assert(rows.length === ids.length, 400, `Missing or retired ${name}`);
   // Touch referenced documents to conflict with concurrent retirement transactions.
@@ -151,13 +158,7 @@ export async function hydrateSongs(rows: Document[]): Promise<any[]> {
 export async function listSongs(query: Record<string, any>) {
   const page = Math.max(1, Math.min(10000, Number(query.page) || 1)),
     limit = Math.max(1, Math.min(50, Number(query.limit) || 24));
-  const match: Document = {
-    status:
-      query.includeRetired === "true"
-        ? { $in: ["active", "retired"] }
-        : "active",
-    fixtureOnly: { $ne: true },
-  };
+  const match: Document = { ...playableSongFilter };
   if (query.q) {
     const pattern = new RegExp(
       "^" + escapeRegex(normalize(String(query.q).slice(0, 200))),
@@ -199,4 +200,24 @@ export async function listSongs(query: Record<string, any>) {
     collection("songs").countDocuments(match),
   ]);
   return { items: await hydrateSongs(rows), total, page, limit };
+}
+
+/** Hide unavailable entries without rewriting stored playlist history. */
+export async function playablePlaylists(playlists: Document[]) {
+  const songs = await collection("songs")
+    .find({
+      ...playableSongFilter,
+      songId: {
+        $in: playlists.flatMap((p) => p.tracks.map((t: any) => t.songId)),
+      },
+    })
+    .project({ songId: 1, _id: 0 })
+    .toArray();
+  const ids = new Set(songs.map((s) => s.songId));
+  return playlists.map((p) => ({
+    ...p,
+    tracks: p.tracks
+      .filter((t: any) => ids.has(t.songId))
+      .map((t: any, i: number) => ({ ...t, position: i + 1 })),
+  }));
 }

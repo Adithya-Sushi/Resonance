@@ -12,6 +12,8 @@ import {
   Trash2,
   Pencil,
   X,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import cytoscape from "cytoscape";
 import {
@@ -164,15 +166,29 @@ function Overview() {
 }
 function Catalog() {
   const [kind, setKind] = useState("songs"),
+    [page, setPage] = useState(1),
     [edit, setEdit] = useState<any>(null),
     [error, setError] = useState("");
   const data = useApi(
-      kind === "songs" ? "/songs?limit=50&includeRetired=true" : "/" + kind,
+      kind === "songs" ? `/songs?limit=24&page=${page}` : "/" + kind,
     ),
     artists = useApi<any[]>("/artists"),
     albums = useApi<any[]>("/albums"),
     genres = useApi<any[]>("/genres");
   const rows = kind === "songs" ? data.data?.items : data.data;
+  const total = data.data?.total || 0;
+  const pageCount = Math.max(1, Math.ceil(total / 24));
+  useEffect(() => {
+    if (kind === "songs" && data.isSuccess && page > pageCount) {
+      setPage(pageCount);
+      setEdit(null);
+    }
+  }, [kind, data.isSuccess, page, pageCount]);
+  const changePage = (next: number) => {
+    setPage(next);
+    setEdit(null);
+    setError("");
+  };
   const key =
     kind === "songs" ? "songId" : kind === "artists" ? "artistId" : "albumId";
   const save = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -232,7 +248,9 @@ function Catalog() {
           value={kind}
           onChange={(e) => {
             setKind(e.target.value);
+            setPage(1);
             setEdit(null);
+            setError("");
           }}
         >
           {["songs", "artists", "albums"].map((k) => (
@@ -249,6 +267,12 @@ function Catalog() {
         </Link>
       </div>
       {error && <Message>{error}</Message>}
+      {data.error && (
+        <Message>
+          Could not load {kind}: {data.error.message}{" "}
+          <button onClick={() => data.refetch()}>Try again</button>
+        </Message>
+      )}
       {edit && (
         <form onSubmit={save} className="form-panel">
           <div className="section-heading">
@@ -413,7 +437,38 @@ function Catalog() {
           <button className="button primary">Save {kind.slice(0, -1)}</button>
         </form>
       )}
-      <div className="panel">
+      {kind === "songs" && data.isSuccess && (
+        <nav
+          className="pagination catalog-pagination"
+          aria-label="Song catalog pages"
+        >
+          <button
+            disabled={page <= 1 || data.isFetching}
+            onClick={() => changePage(page - 1)}
+          >
+            <ChevronLeft size={16} /> Previous
+          </button>
+          <span aria-live="polite">
+            {total
+              ? `${(page - 1) * 24 + 1}–${Math.min(page * 24, total)} of ${total} active songs`
+              : "No active songs"}
+          </span>
+          <button
+            disabled={page >= pageCount || data.isFetching}
+            onClick={() => changePage(page + 1)}
+          >
+            Next <ChevronRight size={16} />
+          </button>
+        </nav>
+      )}
+      <div
+        className="panel"
+        role="region"
+        aria-label="Catalog records"
+        aria-busy={data.isFetching}
+      >
+        {data.isLoading && <p role="status">Loading {kind}…</p>}
+        {data.isSuccess && !rows?.length && <p>No active {kind}.</p>}
         {rows?.map((row: any) => (
           <div className="health-line" key={row[key]}>
             <div>
@@ -992,7 +1047,7 @@ function Analytics() {
           {result.data?.calculatedAt
             ? new Date(result.data.calculatedAt).toLocaleString()
             : ""}{" "}
-          · Application activity
+          · {result.data?.scope || "Active playable catalog only"}
         </p>
         {chart.length > 0 && (
           <div style={{ height: 240 }}>

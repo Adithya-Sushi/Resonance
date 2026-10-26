@@ -18,7 +18,7 @@ import {
   CircleAlert,
 } from "lucide-react";
 import { type Song, mergeRanges, coverage } from "@resonance/shared";
-import { api, client } from "./api";
+import { api, client, useApi } from "./api";
 export const duration = (s: number) =>
   `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 interface PlayerContext {
@@ -62,6 +62,11 @@ export function PlayerProvider({
     [ready, setReady] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
   const song = queue[index];
+  const availability = useApi<{ songIds: string[] }>(
+    "/songs/availability",
+    !!user && queue.length > 0,
+    10000,
+  );
   const yt = useRef<any>(null),
     session = useRef<any>(null),
     songRef = useRef<Song | undefined>(undefined),
@@ -69,6 +74,7 @@ export function PlayerProvider({
     chain = useRef<Promise<any>>(Promise.resolve()),
     starting = useRef<Promise<any> | null>(null),
     callbacks = useRef<any>({}),
+    skipReload = useRef(false),
     generation = useRef(0),
     queueRef = useRef({ queue, index });
   queueRef.current = { queue, index };
@@ -242,6 +248,10 @@ export function PlayerProvider({
   }, []);
   useEffect(() => {
     songRef.current = song;
+    if (skipReload.current) {
+      skipReload.current = false;
+      return;
+    }
     if (song && ready) {
       setError("");
       setUnavailable(false);
@@ -249,6 +259,40 @@ export function PlayerProvider({
       yt.current.loadVideoById(song.media.videoId);
     }
   }, [song?.songId, ready, index]);
+  useEffect(() => {
+    if (!availability.data) return;
+    const ids = new Set(availability.data.songIds);
+    const current = queueRef.current;
+    const remaining = current.queue.filter((s) => ids.has(s.songId));
+    if (remaining.length === current.queue.length) return;
+    client.invalidateQueries({
+      predicate: (query) => query.queryKey[0] !== "/songs/availability",
+    });
+    const keepCurrent = ids.has(current.queue[current.index]?.songId);
+    const nextIndex = keepCurrent
+      ? current.queue.slice(0, current.index).filter((s) => ids.has(s.songId))
+          .length
+      : Math.min(current.index, Math.max(remaining.length - 1, 0));
+    const update = () => {
+      skipReload.current = keepCurrent && nextIndex !== current.index;
+      setQueue(remaining);
+      setIndex(nextIndex);
+      if (!remaining.length) {
+        setPlaying(false);
+        setTime(0);
+        setError("");
+        setUnavailable(false);
+      }
+    };
+    if (keepCurrent) update();
+    else {
+      const token = ++generation.current;
+      yt.current?.pauseVideo?.();
+      finish("stopped").then(() => {
+        if (token === generation.current) update();
+      });
+    }
+  }, [availability.data, queue]);
   useEffect(() => {
     yt.current?.setVolume?.(volume);
   }, [volume]);
@@ -264,6 +308,21 @@ export function PlayerProvider({
   const play = async (songs: Song[], i = 0, playlistId?: string) => {
     if (!user) {
       onSignIn();
+      return;
+    }
+    try {
+      const current = await api<{ songIds: string[] }>("/songs/availability");
+      client.setQueryData(["/songs/availability"], current);
+      const ids = new Set(current.songIds);
+      const selected = songs[i];
+      if (!selected || !ids.has(selected.songId)) {
+        setError("This song is no longer in the active catalog.");
+        return;
+      }
+      i = songs.slice(0, i).filter((s) => ids.has(s.songId)).length;
+      songs = songs.filter((s) => ids.has(s.songId));
+    } catch (e) {
+      setError((e as Error).message);
       return;
     }
     yt.current?.pauseVideo?.();

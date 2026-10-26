@@ -38,6 +38,7 @@ import {
   retire,
   listSongs,
   hydrateSongs,
+  playablePlaylists,
   refs,
 } from "./catalog.js";
 import {
@@ -48,6 +49,10 @@ import {
   plain,
 } from "./analytics.js";
 import { importRouter } from "./imports.js";
+import {
+  playableSessionStages,
+  playableSongFilter,
+} from "./song-availability.js";
 declare module "express-session" {
   interface SessionData {
     userId: string;
@@ -244,20 +249,18 @@ export function createApp() {
         .toArray(),
     ),
   );
-  api.get("/songs", async (req, res) =>
-    res.json(
-      await listSongs({
-        ...req.query,
-        includeRetired: req.user?.roles.includes("admin")
-          ? req.query.includeRetired
-          : undefined,
-      }),
-    ),
-  );
+  api.get("/songs", async (req, res) => res.json(await listSongs(req.query)));
+  api.get("/songs/availability", async (req, res) => {
+    const songs = await collection("songs")
+      .find(playableSongFilter)
+      .project({ songId: 1, _id: 0 })
+      .toArray();
+    res.json({ songIds: songs.map((s) => s.songId) });
+  });
   api.get("/songs/:id", async (req, res) => {
     const s = await collection("songs").findOne({
       songId: uuid.parse(req.params.id),
-      fixtureOnly: { $ne: true },
+      ...playableSongFilter,
     });
     assert(s, 404, "Song not found");
     res.json((await hydrateSongs([s]))[0]);
@@ -340,13 +343,15 @@ export function createApp() {
   });
   api.get("/playlists", auth, async (req, res) =>
     res.json(
-      await collection("playlists")
-        .find({
-          $or: [{ ownerUserId: req.user.userId }, { visibility: "public" }],
-        })
-        .sort({ updatedAt: -1 })
-        .limit(100)
-        .toArray(),
+      await playablePlaylists(
+        await collection("playlists")
+          .find({
+            $or: [{ ownerUserId: req.user.userId }, { visibility: "public" }],
+          })
+          .sort({ updatedAt: -1 })
+          .limit(100)
+          .toArray(),
+      ),
     ),
   );
   async function playlistFor(req: Request) {
@@ -365,21 +370,26 @@ export function createApp() {
     const p = await playlistFor(req);
     const songs = await hydrateSongs(
       await collection("songs")
-        .find({ songId: { $in: p.tracks.map((x: any) => x.songId) } })
+        .find({
+          ...playableSongFilter,
+          songId: { $in: p.tracks.map((x: any) => x.songId) },
+        })
         .toArray(),
     );
+    const byId = new Map(songs.map((s) => [s.songId, s]));
+    const tracks = p.tracks
+      .filter((t: any) => byId.has(t.songId))
+      .map((t: any, i: number) => ({
+        ...t,
+        position: i + 1,
+        song: byId.get(t.songId),
+        unavailable: false,
+      }));
     res.json({
       ...p,
-      tracks: p.tracks.map((t: any) => ({
-        ...t,
-        song: songs.find((s) => s.songId === t.songId),
-        unavailable:
-          songs.find((s) => s.songId === t.songId)?.status !== "active",
-      })),
-      totalDuration: p.tracks.reduce(
-        (n: number, t: any) =>
-          n +
-          Number(songs.find((s) => s.songId === t.songId)?.durationSec || 0),
+      tracks,
+      totalDuration: tracks.reduce(
+        (n: number, t: any) => n + t.song.durationSec,
         0,
       ),
     });
@@ -517,6 +527,7 @@ export function createApp() {
       })
       .parse(req.body);
     const result = await mutation(req, async (s) => {
+      await refs("songs", "songId", [p.songId], s);
       const old = await collection("playback_sessions").findOne(
         { sessionId: p.sessionId },
         { session: s },
@@ -529,9 +540,8 @@ export function createApp() {
         );
         return old;
       }
-      await refs("songs", "songId", [p.songId], s);
       const song = await collection("songs").findOne(
-        { songId: p.songId, fixtureOnly: { $ne: true } },
+        { songId: p.songId, ...playableSongFilter },
         { session: s },
       );
       assert(song, 400, "This song is not playable");
@@ -622,23 +632,30 @@ export function createApp() {
       userId: req.user.userId,
       startedAt: { $gte: from, $lt: to },
     };
-    const rows = await collection("playback_sessions")
-      .find(match)
-      .sort({ startedAt: -1 })
-      .skip((page - 1) * 30)
-      .limit(30)
+    const [result] = await collection("playback_sessions")
+      .aggregate([
+        { $match: match },
+        ...playableSessionStages(),
+        {
+          $facet: {
+            items: [
+              { $sort: { startedAt: -1, sessionId: 1 } },
+              { $skip: (page - 1) * 30 },
+              { $limit: 30 },
+            ],
+            total: [{ $count: "count" }],
+          },
+        },
+      ])
       .toArray();
-    const songs = await hydrateSongs(
-      await collection("songs")
-        .find({ songId: { $in: rows.map((x) => x.songId) } })
-        .toArray(),
-    );
+    const rows: any[] = result.items;
+    const songs = await hydrateSongs(rows.map((x) => x.song));
     res.json({
       items: rows.map((x) => ({
         ...x,
         song: songs.find((s) => s.songId === x.songId),
       })),
-      total: await collection("playback_sessions").countDocuments(match),
+      total: result.total[0]?.count || 0,
       page,
     });
   });
@@ -707,19 +724,30 @@ export function createApp() {
   });
   api.get("/admin/graph", async (req, res) => {
     const root = req.query.root ? uuid.parse(req.query.root) : "";
-    const eligible = (
-      await collection("users")
+    const [eligibleUsers, playableSongs] = await Promise.all([
+      collection("users")
         .find({ status: "active", "privacy.recommendationOptIn": true })
-        .toArray()
-    ).map((x) => x.userId);
+        .project({ userId: 1, _id: 0 })
+        .toArray(),
+      collection("songs")
+        .find(playableSongFilter)
+        .project({ songId: 1, _id: 0 })
+        .toArray(),
+    ]);
+    const eligible = eligibleUsers.map((x) => x.userId);
     const publicPlaylists = (
       await collection("playlists")
         .find({ visibility: "public", ownerUserId: { $in: eligible } })
         .toArray()
     ).map((x) => x.playlistId);
     const result = await cypher(
-      "MATCH (a)-[r]->(b) WHERE ($root='' OR $root IN [a.userId,a.songId,a.artistId,a.albumId,a.genreId,a.playlistId,b.userId,b.songId,b.artistId,b.albumId,b.genreId,b.playlistId]) AND (NOT a:User OR a.userId IN $users) AND (NOT b:User OR b.userId IN $users) AND (NOT a:Playlist OR a.playlistId IN $playlists) AND (NOT b:Playlist OR b.playlistId IN $playlists) WITH type(r) AS kind,collect({a:a,r:r,b:b})[0..50] AS sample UNWIND sample AS row RETURN row.a AS a,row.r AS r,row.b AS b LIMIT 350",
-      { users: eligible, playlists: publicPlaylists, root },
+      "MATCH (a)-[r]->(b) WHERE ($root='' OR $root IN [a.userId,a.songId,a.artistId,a.albumId,a.genreId,a.playlistId,b.userId,b.songId,b.artistId,b.albumId,b.genreId,b.playlistId]) AND (NOT a:User OR a.userId IN $users) AND (NOT b:User OR b.userId IN $users) AND (NOT a:Playlist OR a.playlistId IN $playlists) AND (NOT b:Playlist OR b.playlistId IN $playlists) AND (NOT a:Song OR (a.status='active' AND a.songId IN $songs)) AND (NOT b:Song OR (b.status='active' AND b.songId IN $songs)) WITH type(r) AS kind,collect({a:a,r:r,b:b})[0..50] AS sample UNWIND sample AS row RETURN row.a AS a,row.r AS r,row.b AS b LIMIT 350",
+      {
+        users: eligible,
+        playlists: publicPlaylists,
+        songs: playableSongs.map((x) => x.songId),
+        root,
+      },
     );
     const nodes = new Map();
     const edges = [];
@@ -756,19 +784,28 @@ export function createApp() {
     res.json({ nodes: [...nodes.values()], edges });
   });
   api.get("/admin/status", async (req, res) => {
-    const [counts, failed, oldest, analytics, state] = await Promise.all([
-      collection("sync_outbox")
-        .aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])
-        .toArray(),
-      collection("sync_outbox").find({ status: "failed" }).limit(30).toArray(),
-      collection("sync_outbox")
-        .find({ status: "pending" })
-        .sort({ createdAt: 1 })
-        .limit(1)
-        .toArray(),
-      collection("app_state").findOne({ _id: "analytics" as any }),
-      collection("app_state").findOne({ _id: "worker" as any }),
-    ]);
+    const [counts, failed, oldest, analytics, state, songs] = await Promise.all(
+      [
+        collection("sync_outbox")
+          .aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])
+          .toArray(),
+        collection("sync_outbox")
+          .find({ status: "failed" })
+          .limit(30)
+          .toArray(),
+        collection("sync_outbox")
+          .find({ status: "pending" })
+          .sort({ createdAt: 1 })
+          .limit(1)
+          .toArray(),
+        collection("app_state").findOne({ _id: "analytics" as any }),
+        collection("app_state").findOne({ _id: "worker" as any }),
+        collection("songs")
+          .find(playableSongFilter)
+          .project({ songId: 1, _id: 0 })
+          .toArray(),
+      ],
+    );
     const eligibleIds = (
       await collection("users")
         .find({ status: "active", "privacy.recommendationOptIn": true })
@@ -785,7 +822,9 @@ export function createApp() {
       analytics:
         analytics &&
         JSON.stringify(analytics.eligibleUserIds) ===
-          JSON.stringify(eligibleIds)
+          JSON.stringify(eligibleIds) &&
+        JSON.stringify(analytics.eligibleSongIds) ===
+          JSON.stringify(songs.map((s) => s.songId).sort())
           ? analytics
           : null,
       worker: state,
@@ -923,6 +962,7 @@ export async function recommendations(user: any) {
   const listened = await collection("playback_sessions")
     .aggregate([
       { $match: { userId: user.userId, status: "finalized" } },
+      ...playableSessionStages(),
       {
         $match: {
           $expr: {
@@ -952,14 +992,14 @@ export async function recommendations(user: any) {
         })
         .toArray();
       const eligibleSet = new Set(eligible.map((x) => x.userId));
-      const collaborative = plain(
-        await cypher(queries.C5.query, {
+      const collaborative = (
+        await queryGraph("C5", {
           userId: user.userId,
           neighbors: neighbors.rows.filter((x: any) =>
             eligibleSet.has(x.userId),
           ),
-        }),
-      );
+        })
+      ).rows;
       const genres = await queryGraph("C10", {
         userId: user.userId,
         genreIds: user.preferences.genreIds,
@@ -972,6 +1012,7 @@ export async function recommendations(user: any) {
         .find({
           songId: { $in: followed.rows.map((x: any) => x.songId) },
           "artistCredits.artistId": { $in: [...followIds] },
+          ...playableSongFilter,
         })
         .toArray();
       candidates = [
@@ -1001,7 +1042,7 @@ export async function recommendations(user: any) {
     })),
   );
   const recent = await collection("songs")
-    .find({ status: "active", fixtureOnly: { $ne: true } })
+    .find(playableSongFilter)
     .sort({ createdAt: -1, songId: 1 })
     .limit(50)
     .toArray();
@@ -1027,8 +1068,7 @@ export async function recommendations(user: any) {
     await collection("songs")
       .find({
         songId: { $in: unique.map((x) => x.songId) },
-        status: "active",
-        fixtureOnly: { $ne: true },
+        ...playableSongFilter,
       })
       .toArray(),
   );

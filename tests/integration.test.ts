@@ -253,6 +253,78 @@ describe.skipIf(!enabled)("real MongoDB replica set and isolated Neo4j", () => {
         ),
       ).toBe(true);
   });
+  it("graph explorer excludes unavailable songs even before the graph rebuilds", async () => {
+    const artistId = randomUUID();
+    const { _id, ...template } = data.songs[0];
+    const songs = [
+      "active",
+      "retired",
+      "fixture",
+      "missing",
+      "graph-retired",
+    ].map((kind) => ({
+      ...template,
+      songId: randomUUID(),
+      title: `Explorer test ${kind}`,
+      status: kind === "retired" ? "retired" : "active",
+      fixtureOnly: kind === "fixture",
+      media: { provider: "youtube", videoId: randomUUID().slice(0, 11) },
+      kind,
+    }));
+    const ids = songs.map((s) => s.songId);
+    try {
+      await collection("songs").insertMany(
+        songs.filter((s) => s.kind !== "missing"),
+      );
+      // Deliberately stale Neo4j data: MongoDB is authoritative for eligibility.
+      await cypher(
+        "CREATE (a:Artist {artistId:$artistId, name:'Explorer test'}) WITH a MATCH (u:User {userId:$userId}) UNWIND $songs AS row CREATE (s:Song {songId:row.songId, title:row.title, status:row.status}) CREATE (s)-[:PERFORMED_BY]->(a) CREATE (u)-[:LISTENED_TO]->(s)",
+        {
+          artistId,
+          userId: data.users[0].userId,
+          songs: songs.map((s) => ({
+            songId: s.songId,
+            title: s.title,
+            status: s.kind === "graph-retired" ? "retired" : "active",
+          })),
+        },
+      );
+      const explorer = await admin.get(`/api/v1/admin/graph?root=${artistId}`);
+      expect(explorer.status).toBe(200);
+      expect(
+        explorer.body.nodes
+          .filter((n: any) => n.data.type === "Song")
+          .map((n: any) => n.data.id),
+      ).toEqual([songs[0].songId]);
+      expect(explorer.body.edges).toHaveLength(1);
+      for (const song of songs.slice(1)) {
+        const focused = await admin.get(
+          `/api/v1/admin/graph?root=${song.songId}`,
+        );
+        expect(focused.status).toBe(200);
+        expect(focused.body).toEqual({ nodes: [], edges: [] });
+      }
+      const active = await admin.get(
+        `/api/v1/admin/graph?root=${songs[0].songId}`,
+      );
+      expect(active.body.edges).toHaveLength(2);
+      const retired = await admin
+        .delete(`/api/v1/admin/songs/${songs[0].songId}`)
+        .set("X-CSRF-Token", token);
+      expect(retired.status).toBe(200);
+      const immediatelyAfterRetirement = await admin.get(
+        `/api/v1/admin/graph?root=${artistId}`,
+      );
+      expect(immediatelyAfterRetirement.body).toEqual({ nodes: [], edges: [] });
+    } finally {
+      await cypher(
+        "MATCH (n) WHERE n.songId IN $ids OR n.artistId=$artistId DETACH DELETE n",
+        { ids, artistId },
+      );
+      await collection("songs").deleteMany({ songId: { $in: ids } });
+      await collection("sync_outbox").deleteMany({ aggregateId: { $in: ids } });
+    }
+  });
   it("keeps followed artists and preferred genres ahead of duplicate catalog candidates", async () => {
     const chill = data.genres.find((g: any) => g.name === "Chill").genreId;
     const clarx = data.artists.find((a: any) => a.name === "Clarx").artistId;
@@ -317,6 +389,30 @@ describe.skipIf(!enabled)("real MongoDB replica set and isolated Neo4j", () => {
     expect(stats?.degrees.length).toBeGreaterThan(0);
     expect(stats?.similarities.length).toBeGreaterThan(0);
     expect(stats?.calculatedAt).toBeInstanceOf(Date);
+  });
+  it("hides cached graph statistics after a song retires until they are recalculated", async () => {
+    expect(
+      (await admin.get("/api/v1/admin/status")).body.analytics,
+    ).not.toBeNull();
+    const songId = data.songs[0].songId;
+    await collection("songs").updateOne(
+      { songId },
+      { $set: { status: "retired" } },
+    );
+    try {
+      expect(
+        (await admin.get("/api/v1/admin/status")).body.analytics,
+      ).toBeNull();
+      await calculateAnalytics();
+      expect(
+        (await admin.get("/api/v1/admin/status")).body.analytics,
+      ).toBeNull();
+    } finally {
+      await collection("songs").updateOne(
+        { songId },
+        { $set: { status: "active" } },
+      );
+    }
   });
   it("opt-out removes all user edges and owned public playlists", async () => {
     await collection("users").updateOne(

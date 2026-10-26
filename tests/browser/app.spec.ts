@@ -140,6 +140,108 @@ test("genre discovery reaches songs beyond the initial catalog page", async ({
     page.getByRole("button", { name: "Play Faded", exact: true }),
   ).toHaveCount(0);
 });
+test("admin Catalog browses every active song and resets pagination when changing type", async ({
+  page,
+}) => {
+  await login(page, true);
+  const expected = [];
+  for (let i = 1; ; i++) {
+    const response = await page.request.get(`/api/v1/songs?limit=50&page=${i}`);
+    expect(response.ok()).toBe(true);
+    const result = await response.json();
+    expected.push(...result.items);
+    if (expected.length >= result.total) break;
+  }
+  expect(expected).toHaveLength(70);
+  const requests: URL[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/v1/songs") requests.push(url);
+  });
+  await page.getByRole("link", { name: "Admin studio", exact: true }).click();
+  await page.getByRole("link", { name: "Catalog", exact: true }).click();
+  const records = page.getByRole("region", { name: "Catalog records" });
+  const pages = page.getByRole("navigation", { name: "Song catalog pages" });
+  await expect(pages.getByRole("button", { name: "Previous" })).toBeDisabled();
+  const seen: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const batch = expected.slice(i * 24, (i + 1) * 24);
+    await expect(pages).toContainText(
+      `${i * 24 + 1}–${i * 24 + batch.length} of 70 active songs`,
+    );
+    await expect(records.locator("strong")).toHaveText(
+      batch.map((s) => s.title),
+    );
+    await expect(records.locator("small")).toHaveText(
+      batch.map(() => "active"),
+    );
+    seen.push(...(await records.locator("strong").allTextContents()));
+    if (i < 2) await pages.getByRole("button", { name: "Next" }).click();
+  }
+  expect(seen).toEqual(expected.map((s) => s.title));
+  await expect(pages.getByRole("button", { name: "Next" })).toBeDisabled();
+  await pages.getByRole("button", { name: "Previous" }).click();
+  await expect(pages).toContainText("25–48 of 70 active songs");
+  await page.getByLabel("Catalog type").selectOption("artists");
+  await expect(pages).toHaveCount(0);
+  await page.getByLabel("Catalog type").selectOption("songs");
+  await expect(pages).toContainText("1–24 of 70 active songs");
+  expect(requests.length).toBeGreaterThanOrEqual(3);
+  expect(requests.every((url) => !url.searchParams.has("includeRetired"))).toBe(
+    true,
+  );
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth,
+    ),
+  ).toBe(true);
+});
+
+test("admin Catalog returns to a valid page after retiring its last song", async ({
+  page,
+}) => {
+  await login(page, true);
+  const response = await page.request.get("/api/v1/songs?limit=25");
+  const { items } = await response.json();
+  const last = items[24];
+  await page.route("**/api/v1/songs?*", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const pageNumber = Number(params.get("page") || 1);
+    const limit = Number(params.get("limit") || 24);
+    await route.fulfill({
+      json: {
+        items: items.slice((pageNumber - 1) * limit, pageNumber * limit),
+        total: items.length,
+        page: pageNumber,
+        limit,
+      },
+    });
+  });
+  await page.route(`**/api/v1/admin/songs/${last.songId}`, async (route) => {
+    expect(route.request().method()).toBe("DELETE");
+    items.pop();
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.getByRole("link", { name: "Admin studio", exact: true }).click();
+  await page.getByRole("link", { name: "Catalog", exact: true }).click();
+  const pages = page.getByRole("navigation", { name: "Song catalog pages" });
+  await pages.getByRole("button", { name: "Next" }).click();
+  await expect(pages).toContainText("25–25 of 25 active songs");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page
+    .getByRole("button", { name: `Retire ${last.title}`, exact: true })
+    .click();
+  await expect(pages).toContainText("1–24 of 24 active songs");
+  await expect(
+    page.getByRole("region", { name: "Catalog records" }).locator("strong"),
+  ).toHaveCount(24);
+  await expect(
+    page.getByRole("button", { name: `Retire ${last.title}`, exact: true }),
+  ).toHaveCount(0);
+  await expect(pages.getByRole("button", { name: "Next" })).toBeDisabled();
+  await expect(pages.getByRole("button", { name: "Previous" })).toBeDisabled();
+});
+
 test("admin import clearly explains missing API configuration", async ({
   page,
 }) => {
@@ -184,6 +286,75 @@ test("controlled player starts, remains mounted across routes, and checkpoints",
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   expect((await response).status()).toBe(200);
 });
+test("retired songs leave the player queue and cached catalog, including during playback", async ({
+  page,
+}) => {
+  await page.route("https://www.youtube.com/iframe_api", (route) =>
+    route.fulfill({
+      contentType: "application/javascript",
+      body: `window.YT={Player:class{constructor(id,o){this.state=2;this.t=0;this.o=o;setTimeout(()=>o.events.onReady(),10);setInterval(()=>{if(this.state===1)this.t+=.25},250)}setVolume(){}getCurrentTime(){return this.t}getPlayerState(){return this.state}getPlaybackRate(){return 1}setPlaybackRate(){}loadVideoById(){this.t=0;this.playVideo()}playVideo(){this.state=1;this.o.events.onStateChange({data:1})}pauseVideo(){this.state=2;this.o.events.onStateChange({data:2})}}};window.onYouTubeIframeAPIReady();`,
+    }),
+  );
+  await login(page);
+  const response = await page.request.get("/api/v1/songs?limit=24");
+  const { items } = await response.json();
+  const ids = new Set<string>(items.map((s: any) => s.songId));
+  await page.route("**/api/v1/songs/availability", (route) =>
+    route.fulfill({ json: { songIds: [...ids] } }),
+  );
+  await page.route(/\/api\/v1\/songs\?/, async (route) => {
+    const songs = items.filter((s: any) => ids.has(s.songId));
+    const params = new URL(route.request().url()).searchParams;
+    const limit = Number(params.get("limit") || 24);
+    const currentPage = Number(params.get("page") || 1);
+    await route.fulfill({
+      json: {
+        items: songs.slice((currentPage - 1) * limit, currentPage * limit),
+        total: songs.length,
+        page: currentPage,
+        limit,
+      },
+    });
+  });
+  await page.getByRole("link", { name: "Explore", exact: true }).click();
+  await page
+    .getByRole("button", { name: `Play ${items[0].title}`, exact: true })
+    .click();
+  await expect(page.locator(".track-caption h3")).toHaveText(items[0].title);
+  await expect(page.locator(".queue-list .queue-item")).toHaveCount(8);
+  // A stale song row must be checked again before it can become Now playing.
+  ids.delete(items[2].songId);
+  await page
+    .getByRole("button", { name: `Play ${items[2].title}`, exact: true })
+    .click();
+  await expect(
+    page
+      .locator(".queue-list strong")
+      .filter({
+        hasText: new RegExp(
+          `^${items[2].title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+        ),
+      }),
+  ).toHaveCount(0);
+  await expect(page.locator(".track-caption h3")).toHaveText(items[0].title);
+  await expect(
+    page.getByRole("button", { name: `Play ${items[2].title}`, exact: true }),
+  ).toHaveCount(0);
+  // Polling also removes a retired current track without another Play click.
+  ids.delete(items[0].songId);
+  await expect(page.locator(".track-caption h3")).toHaveText(items[1].title, {
+    timeout: 15000,
+  });
+  await expect(
+    page.getByRole("button", { name: `Play ${items[0].title}`, exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page
+      .locator(".player-bar")
+      .getByRole("button", { name: "Pause", exact: true }),
+  ).toBeVisible();
+});
+
 test("blocked YouTube videos explain the failure beside the controls and another track can play", async ({
   page,
 }) => {

@@ -24,6 +24,8 @@ Open **http://127.0.0.1:5173**. The API runs on port 4000; Neo4j Browser is at h
 
 `SEED_PASSWORD` changes the password used for newly seeded accounts. The 500 initial listening sessions are synthetic and labeled in the history screen. The actual playable catalog contains real YouTube videos. Availability can change by uploader, region, or account; the player reports unavailable videos and offers an external YouTube link.
 
+Catalog views, playlists, recommendations, listening reports, history, and graph projections include only songs in the current active, non-fixture catalog. Playlist counts and durations exclude unavailable entries while preserving repeated active songs. Direct links and playback requests cannot retrieve retired songs. Player queues revalidate on Play and every ten seconds while populated. Retired or missing songs do not contribute to rankings or totals; stale graph statistics stay hidden until refreshed. Historical records remain stored, and demo sessions for active songs still contribute to reports.
+
 ## Automated music importing
 
 1. In Google Cloud Console, enable **YouTube Data API v3** and create an API key restricted to this API.

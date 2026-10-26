@@ -8,6 +8,10 @@ import {
 } from "../../api/src/db.js";
 import { qualified } from "@resonance/shared";
 import { plain } from "../../api/src/analytics.js";
+import {
+  isPlayableSong,
+  playableSongFilter,
+} from "../../api/src/song-availability.js";
 export async function sourceSnapshot() {
   return transaction(async (s) => {
     const result: Record<string, any[]> = {};
@@ -33,7 +37,8 @@ export function buildProjection(
     (u) => u.status === "active" && u.privacy.recommendationOptIn,
   );
   const userIds = new Set(users.map((u) => u.userId));
-  const songIds = new Set(data.songs.map((s) => s.songId));
+  const songs = data.songs.filter(isPlayableSong);
+  const songIds = new Set(songs.map((s) => s.songId));
   const artistIds = new Set(data.artists.map((a) => a.artistId));
   const albumIds = new Set(data.albums.map((a) => a.albumId));
   const genreIds = new Set(data.genres.map((g) => g.genreId));
@@ -110,7 +115,7 @@ export function buildProjection(
       name: g.name,
       status: g.status,
     })),
-    Song: data.songs.map((s) => ({
+    Song: songs.map((s) => ({
       songId: s.songId,
       title: s.title,
       durationSec: s.durationSec,
@@ -150,7 +155,7 @@ export function buildProjection(
           playlistId: p.playlistId,
         })),
     ),
-    PERFORMED_BY: data.songs.flatMap((s) =>
+    PERFORMED_BY: songs.flatMap((s) =>
       s.artistCredits
         .filter((a: any) => artistIds.has(a.artistId))
         .map((a: any) => ({
@@ -159,12 +164,12 @@ export function buildProjection(
           role: a.role,
         })),
     ),
-    IN_GENRE: data.songs.flatMap((s) =>
+    IN_GENRE: songs.flatMap((s) =>
       s.genreIds
         .filter((g: string) => genreIds.has(g))
         .map((genreId: string) => ({ songId: s.songId, genreId })),
     ),
-    RELEASED_ON: data.songs
+    RELEASED_ON: songs
       .filter((s) => albumIds.has(s.albumId))
       .map((s) => ({
         songId: s.songId,
@@ -250,6 +255,11 @@ export async function calculateAnalytics() {
   )
     .map((x) => x.userId as string)
     .sort();
+  const projectedSongs = (
+    await cypher('MATCH (s:Song {status:"active"}) RETURN s.songId AS songId')
+  )
+    .map((s) => s.songId as string)
+    .sort();
   const suffix = randomUUID().replaceAll("-", "");
   const similarity = "similarity_" + suffix,
     degree = "degree_" + suffix;
@@ -307,6 +317,15 @@ export async function calculateAnalytics() {
     );
     if (JSON.stringify([...eligible].sort()) !== JSON.stringify(projectedUsers))
       return;
+    const currentSongs = (
+      await collection("songs")
+        .find(playableSongFilter)
+        .project({ songId: 1, _id: 0 })
+        .toArray()
+    )
+      .map((s) => s.songId)
+      .sort();
+    if (JSON.stringify(currentSongs) !== JSON.stringify(projectedSongs)) return;
     similarities = similarities.filter(
       (x) => eligible.has(x.userId) && eligible.has(x.neighborId),
     );
@@ -315,8 +334,9 @@ export async function calculateAnalytics() {
       {
         $set: {
           calculatedAt: new Date(),
-          scope: "Active opted-in listeners",
+          scope: "Active playable catalog; active opted-in listeners",
           eligibleUserIds: projectedUsers,
+          eligibleSongIds: projectedSongs,
           similarities,
           degrees,
           algorithms: [

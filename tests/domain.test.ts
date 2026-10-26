@@ -11,6 +11,7 @@ import {
 } from "../packages/shared/src/index.js";
 import { seedData, seedId } from "../apps/api/src/seed-data.js";
 import { buildProjection } from "../apps/worker/src/projection.js";
+import { playableFixtures } from "./helpers/playable-fixtures.js";
 describe("YouTube input", () => {
   it.each([
     "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -123,7 +124,7 @@ describe("Playlists", () => {
     expect(new RegExp("^" + escapeRegex("a.*")).test("aHello")).toBe(false));
 });
 describe("Deterministic database fixtures", () => {
-  const data = seedData(true, "hash", new Date("2026-09-18"));
+  const data = playableFixtures();
   const graph = buildProjection(data, new Date("2026-09-18"));
   it("has exact authoritative and graph counts", () => {
     expect(Object.values(data).reduce((n, x) => n + x.length, 0)).toBe(808);
@@ -139,8 +140,33 @@ describe("Deterministic database fixtures", () => {
     expect(
       data.playback_sessions.some((s) => s.userId === data.users[19].userId),
     ).toBe(false));
-  it("does not make fixture songs playable", () =>
-    expect(data.songs.every((s) => s.media.provider === "fixture")).toBe(true));
+  it("excludes non-playable fixture songs from the graph", () => {
+    const fixtures = seedData(true, "hash", new Date("2026-09-18"));
+    expect(fixtures.songs.every((s) => s.media.provider === "fixture")).toBe(
+      true,
+    );
+    const p = buildProjection(fixtures);
+    expect(p.nodes.Song).toEqual([]);
+    for (const edge of [
+      "LISTENED_TO",
+      "CONTAINS",
+      "PERFORMED_BY",
+      "IN_GENRE",
+      "RELEASED_ON",
+    ])
+      expect(p.edges[edge]).toEqual([]);
+  });
+  it("excludes retired and missing songs from graph nodes and relationships", () => {
+    const changed = structuredClone(data);
+    const retired = changed.songs[0];
+    retired.status = "retired";
+    const missing = changed.songs.pop()!;
+    const p = buildProjection(changed);
+    const unavailable = new Set([retired.songId, missing.songId]);
+    expect(p.nodes.Song.some((s) => unavailable.has(s.songId))).toBe(false);
+    for (const rows of Object.values(p.edges))
+      expect(rows.some((r) => unavailable.has(r.songId))).toBe(false);
+  });
   it("excludes private playlists and opted-out users", () => {
     const changed = structuredClone(data);
     changed.users[0].privacy.recommendationOptIn = false;

@@ -4,7 +4,7 @@ process.env.NEO4J_URI = "bolt://127.0.0.1:7688";
 const { collection, initDb, closeDb, cypher } = await import(
   "../apps/api/src/db.js"
 );
-const { seedData } = await import("../apps/api/src/seed-data.js");
+const { playableFixtures } = await import("./helpers/playable-fixtures.js");
 const { aggregate, queryGraph, plain } = await import(
   "../apps/api/src/analytics.js"
 );
@@ -12,7 +12,7 @@ const { projectSnapshot, calculateAnalytics } = await import(
   "../apps/worker/src/projection.js"
 );
 const now = new Date("2026-09-18T00:00:00Z");
-const data = seedData(true, "non-login-fixture", now);
+const data = playableFixtures(now);
 const userId = data.users[0].userId;
 const qualified = (s: any) =>
   s.playedSeconds >= Math.min(30, s.durationSecSnapshot / 2);
@@ -58,7 +58,7 @@ const neighbors = data.users
   .slice(0, 10);
 
 describe.skipIf(process.env.INTEGRATION !== "1")(
-  "exact PDF fixtures and independent query oracles",
+  "playable catalog fixtures and independent query oracles",
   () => {
     beforeAll(async () => {
       await initDb();
@@ -347,6 +347,129 @@ describe.skipIf(process.env.INTEGRATION !== "1")(
               .map((s) => s.userId),
           ).size,
         );
+    });
+    it("filters current catalog eligibility before graph rankings and listening totals during projection lag", async () => {
+      const retiredIds = data.songs.slice(0, 80).map((s) => s.songId);
+      const fixture = data.songs[80];
+      const missing = data.songs[81];
+      const unavailable = new Set([
+        ...retiredIds,
+        fixture.songId,
+        missing.songId,
+      ]);
+      const activeSongs = data.songs.filter((s) => !unavailable.has(s.songId));
+      const activeIds = new Set(activeSongs.map((s) => s.songId));
+      await collection("songs").updateMany(
+        { songId: { $in: retiredIds } },
+        { $set: { status: "retired" } },
+      );
+      await collection("songs").updateOne(
+        { songId: fixture.songId },
+        { $set: { fixtureOnly: true } },
+      );
+      await collection("songs").deleteOne({ songId: missing.songId });
+      try {
+        // The graph is intentionally not rebuilt; all old nodes still say active.
+        for (const id of ["C1", "C3", "C5", "C6", "C8", "C9", "C10"]) {
+          const result = await queryGraph(id, params);
+          for (const row of result.rows) {
+            if (row.songId) expect(activeIds.has(row.songId)).toBe(true);
+            if (row.path)
+              expect(
+                row.path.some((node: string) => unavailable.has(node)),
+              ).toBe(false);
+          }
+        }
+        const popularity = await queryGraph("C9", params);
+        expect(new Set(popularity.rows.map((r: any) => r.songId))).toEqual(
+          activeIds,
+        );
+        const artists = await queryGraph("C2", params);
+        for (const row of artists.rows) {
+          const credited = new Set(
+            activeSongs
+              .filter((s) =>
+                s.artistCredits.some((c) => c.artistId === row.artistId),
+              )
+              .map((s) => s.songId),
+          );
+          expect(row.seconds).toBeCloseTo(
+            sum(
+              sessions.filter(
+                (s) => s.userId === userId && credited.has(s.songId),
+              ),
+              "playedSeconds",
+            ),
+          );
+        }
+        const activeHeard = (id: string) =>
+          new Set(
+            sessions
+              .filter(
+                (s) =>
+                  s.userId === id &&
+                  qualified(s) &&
+                  s.endReason !== "skip" &&
+                  activeIds.has(s.songId),
+              )
+              .map((s) => s.songId),
+          );
+        const ownActive = activeHeard(userId);
+        const expectedNeighbors = data.users
+          .filter((u) => u.userId !== userId)
+          .map((u) => {
+            const theirs = activeHeard(u.userId);
+            const shared = overlap(ownActive, theirs);
+            return {
+              userId: u.userId,
+              shared,
+              score: shared / (ownActive.size + theirs.size - shared),
+            };
+          })
+          .filter((n) => n.shared >= 2)
+          .sort((a, b) => b.score - a.score || a.userId.localeCompare(b.userId))
+          .slice(0, 10);
+        expect((await queryGraph("C4", params)).rows).toEqual(
+          expectedNeighbors,
+        );
+        const sourceTracks = new Set<string>(
+          data.playlists[1].tracks
+            .filter((t: any) => activeIds.has(t.songId))
+            .map((t: any) => t.songId),
+        );
+        const expectedOverlap = data.playlists
+          .filter((p) => p.playlistId !== params.playlistId)
+          .map((p) => {
+            const tracks = new Set<string>(
+              p.tracks
+                .filter((t: any) => activeIds.has(t.songId))
+                .map((t: any) => t.songId),
+            );
+            const shared = overlap(sourceTracks, tracks);
+            return {
+              playlistId: p.playlistId,
+              shared,
+              score: shared / (sourceTracks.size + tracks.size - shared),
+            };
+          })
+          .filter((p) => p.shared)
+          .sort(
+            (a, b) =>
+              b.score - a.score || a.playlistId.localeCompare(b.playlistId),
+          );
+        expect((await queryGraph("C7", params)).rows).toEqual(expectedOverlap);
+      } finally {
+        await collection("songs").updateMany(
+          { songId: { $in: retiredIds } },
+          { $set: { status: "active" } },
+        );
+        await collection("songs").updateOne(
+          { songId: fixture.songId },
+          { $set: { fixtureOnly: false } },
+        );
+        const { _id, ...restored } = missing as any;
+        await collection("songs").insertOne(restored);
+      }
     });
     it("seven-day query counts 1 recent play instead of 101 lifetime plays", async () => {
       await collection("playback_sessions").deleteMany({});
