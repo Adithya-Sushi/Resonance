@@ -7,7 +7,6 @@ import session from "express-session";
 import MongoStore from "connect-mongo";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
-import argon2 from "argon2";
 import { randomUUID, randomBytes, timingSafeEqual } from "node:crypto";
 import { z, ZodError } from "zod";
 import path from "node:path";
@@ -15,6 +14,8 @@ import { fileURLToPath } from "node:url";
 import {
   credentials,
   register,
+  forgotPassword,
+  resetPassword,
   profile,
   playlistInput,
   playlistEdit,
@@ -33,6 +34,14 @@ import {
   cypher,
 } from "./db.js";
 import { HttpError, assert } from "./errors.js";
+import {
+  accounts,
+  checkLogin,
+  completePasswordReset,
+  hashPassword,
+  passwordExpired,
+  requestPasswordReset,
+} from "./password-auth.js";
 import {
   saveCatalog,
   retire,
@@ -57,6 +66,7 @@ declare module "express-session" {
   interface SessionData {
     userId: string;
     csrf: string;
+    passwordVersion: number;
   }
 }
 declare global {
@@ -100,17 +110,26 @@ export function createApp() {
     }),
   );
   app.use(express.json({ limit: "128kb" }));
+  const sessionStore = MongoStore.create({
+    clientPromise: Promise.resolve(mongo),
+    dbName: config.db,
+    collectionName: "auth_sessions",
+  });
+  const touchSession = sessionStore.touch.bind(sessionStore);
+  sessionStore.touch = (id, data, done) =>
+    touchSession(id, data, (error) => {
+      // Sign-in or sign-out can remove a session while another request is finishing.
+      done?.(
+        error?.message === "Unable to find the session to touch" ? null : error,
+      );
+    });
   app.use(
     session({
       name: "resonance.sid",
       secret: config.secret,
       resave: false,
       saveUninitialized: false,
-      store: MongoStore.create({
-        clientPromise: Promise.resolve(mongo),
-        dbName: config.db,
-        collectionName: "auth_sessions",
-      }),
+      store: sessionStore,
       cookie: {
         httpOnly: true,
         sameSite: "lax",
@@ -125,12 +144,20 @@ export function createApp() {
     if (req.path === "/auth/me" && !req.session.csrf)
       req.session.csrf = randomBytes(24).toString("hex");
     if (req.session.userId) {
-      req.user = await collection("users").findOne({
+      const user = await accounts.findOne({
         userId: req.session.userId,
         status: "active",
       });
-      if (!req.user) {
+      if (
+        user &&
+        !passwordExpired(user) &&
+        (req.session.passwordVersion ?? 0) ===
+          (user.security?.passwordVersion ?? 0)
+      ) {
+        req.user = user;
+      } else {
         delete req.session.userId;
+        delete req.session.passwordVersion;
       }
     }
     next();
@@ -161,7 +188,13 @@ export function createApp() {
     u
       ? Object.fromEntries(
           Object.entries(u).filter(
-            ([k]) => !["_id", "passwordHash", "referenceRevision"].includes(k),
+            ([k]) =>
+              ![
+                "_id",
+                "passwordHash",
+                "referenceRevision",
+                "security",
+              ].includes(k),
           ),
         )
       : null;
@@ -187,23 +220,29 @@ export function createApp() {
     limit: 25,
     standardHeaders: "draft-8",
     legacyHeaders: false,
+    message: { error: "Too many requests. Please try again later." },
   });
-  const establish = async (req: Request, userId: string) => {
+  const establish = async (
+    req: Request,
+    userId: string,
+    passwordVersion = 0,
+  ) => {
     await new Promise<void>((resolve, reject) =>
       req.session.regenerate((e) => (e ? reject(e) : resolve())),
     );
     req.session.userId = userId;
+    req.session.passwordVersion = passwordVersion;
     req.session.csrf = randomBytes(24).toString("hex");
   };
   api.post("/auth/register", limiter, async (req, res) => {
     const input = register.parse(req.body);
-    const passwordHash = await argon2.hash(input.password, {
-      type: argon2.argon2id,
-    });
+    const passwordHash = await hashPassword(input.password);
+    const now = new Date();
     const user = {
       userId: randomUUID(),
       emailNormalized: input.email,
       passwordHash,
+      security: { passwordChangedAt: now },
       displayName: input.displayName,
       roles: ["listener"],
       country: "",
@@ -211,8 +250,8 @@ export function createApp() {
       privacy: { recommendationOptIn: true },
       status: "active",
       version: 1,
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      createdAt: now,
+      updatedAt: now,
     };
     await transaction(async (s) => {
       await collection("users").insertOne(user, { session: s });
@@ -223,17 +262,19 @@ export function createApp() {
   });
   api.post("/auth/login", limiter, async (req, res) => {
     const input = credentials.parse(req.body);
-    const u = await collection("users").findOne({
-      emailNormalized: input.email,
-      status: "active",
-    });
-    assert(
-      u && (await argon2.verify(u.passwordHash, input.password)),
-      401,
-      "Incorrect email or password",
-    );
-    await establish(req, u.userId);
+    const u = await checkLogin(input.email, input.password);
+    await establish(req, u.userId, u.security?.passwordVersion);
     res.json({ user: safeUser(u), csrfToken: req.session.csrf });
+  });
+  api.post("/auth/forgot-password", limiter, async (req, res) => {
+    const { email } = forgotPassword.parse(req.body);
+    await requestPasswordReset(email);
+    res.status(202).json({ ok: true });
+  });
+  api.post("/auth/reset-password", limiter, async (req, res) => {
+    const { email, code, password } = resetPassword.parse(req.body);
+    await completePasswordReset(email, code, password);
+    res.json({ ok: true });
   });
   api.post("/auth/logout", (req, res, next) =>
     req.session.destroy((e) => {
@@ -327,6 +368,10 @@ export function createApp() {
       );
       await collection("auth_sessions").deleteMany(
         { session: { $regex: id } },
+        { session: s },
+      );
+      await collection("auth_mail").deleteMany(
+        { recipient: req.user.emailNormalized },
         { session: s },
       );
       await collection("app_state").deleteOne(
@@ -876,6 +921,7 @@ export function createApp() {
     );
   }
   app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
     if (err instanceof ZodError)
       return res.status(400).json({
         error: err.issues
@@ -894,6 +940,7 @@ export function createApp() {
           : 500;
     if (code === 500) console.error(err);
     res.status(code).json({
+      ...(err instanceof HttpError && err.code ? { code: err.code } : {}),
       error:
         code === 500
           ? "Operation failed. Retry or inspect server logs."

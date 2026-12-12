@@ -149,6 +149,8 @@ export async function initDb() {
       ["sync_outbox", { affectedUserId: 1 }],
       ["import_jobs", { jobId: 1 }, { unique: true }],
       ["import_jobs", { status: 1, createdAt: 1 }],
+      ["auth_mail", { nextAttemptAt: 1 }],
+      ["auth_mail", { expiresAt: 1 }, { expireAfterSeconds: 0 }],
     ];
   for (const [name, keys, opts] of indexes)
     await collection(name).createIndex(keys, opts || {});

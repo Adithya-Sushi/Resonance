@@ -47,13 +47,13 @@
             "description": "Validation failure"
           },
           "401": {
-            "description": "Authentication required"
+            "description": "Incorrect email or password"
           },
           "403": {
-            "description": "Role or CSRF check failed"
+            "description": "CSRF check failed, or PASSWORD_EXPIRED for a valid expired password"
           },
-          "409": {
-            "description": "Version or identity conflict"
+          "423": {
+            "description": "ACCOUNT_LOCKED until midnight in the configured authentication time zone"
           },
           "503": {
             "description": "Dependency unavailable"
@@ -81,9 +81,7 @@
                     "format": "email"
                   },
                   "password": {
-                    "type": "string",
-                    "minLength": 12,
-                    "maxLength": 128
+                    "type": "string"
                   }
                 },
                 "required": ["email", "password"]
@@ -95,10 +93,10 @@
     },
     "/auth/register": {
       "post": {
-        "summary": "Register",
+        "summary": "Register an account",
         "responses": {
-          "200": {
-            "description": "Success"
+          "201": {
+            "description": "Account created and signed in"
           },
           "400": {
             "description": "Validation failure"
@@ -140,7 +138,8 @@
                   "password": {
                     "type": "string",
                     "minLength": 12,
-                    "maxLength": 128
+                    "maxLength": 128,
+                    "description": "Includes uppercase and lowercase letters, a digit, and a special character. Excludes whitespace and the part of the email before @."
                   },
                   "displayName": {
                     "type": "string"
@@ -150,6 +149,85 @@
               }
             }
           }
+        }
+      }
+    },
+    "/auth/forgot-password": {
+      "post": {
+        "summary": "Request a one-time password reset code",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email"],
+                "properties": {
+                  "email": { "type": "string", "format": "email" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Request accepted. A code is queued for eligible accounts."
+          },
+          "400": { "description": "Validation failure" },
+          "403": { "description": "CSRF check failed" },
+          "429": { "description": "Too many requests" }
+        }
+      }
+    },
+    "/auth/reset-password": {
+      "post": {
+        "summary": "Set a new password using the emailed code",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "code", "password"],
+                "properties": {
+                  "email": { "type": "string", "format": "email" },
+                  "code": { "type": "string", "pattern": "^[0-9]{6}$" },
+                  "password": {
+                    "type": "string",
+                    "minLength": 12,
+                    "maxLength": 128,
+                    "description": "Meets the registration password rules and differs from the five most recent passwords."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Password reset and existing sessions revoked"
+          },
+          "400": {
+            "description": "Invalid or expired code, or password validation failed"
+          },
+          "403": { "description": "CSRF check failed" },
+          "429": { "description": "Too many requests" }
         }
       }
     },

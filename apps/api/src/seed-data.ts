@@ -64,6 +64,7 @@ export function seedData(
           ? "listener@resonance.local"
           : `listener${i}@resonance.local`,
     passwordHash,
+    security: { passwordChangedAt: now },
     displayName:
       i === 0 ? "Alex Morgan" : i === 1 ? "Sam Rivers" : `Demo listener ${i}`,
     roles: i === 0 ? ["admin", "listener"] : ["listener"],

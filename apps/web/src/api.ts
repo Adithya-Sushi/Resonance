@@ -3,6 +3,14 @@ export const client = new QueryClient({
   defaultOptions: { queries: { retry: 1, staleTime: 15000 } },
 });
 let csrf = "";
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public code?: string,
+  ) {
+    super(message);
+  }
+}
 export async function api<T = any>(
   url: string,
   method = "GET",
@@ -19,7 +27,7 @@ export async function api<T = any>(
   });
   const data = await r.json();
   if (data.csrfToken) csrf = data.csrfToken;
-  if (!r.ok) throw new Error(data.error || "Request failed");
+  if (!r.ok) throw new ApiError(data.error || "Request failed", data.code);
   return data;
 }
 export const useApi = <T = any>(

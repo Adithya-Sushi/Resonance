@@ -1,5 +1,8 @@
 import { test, expect, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
+import { randomUUID } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
 async function login(page: Page, admin = false) {
   await page.goto("/");
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -13,6 +16,57 @@ async function login(page: Page, admin = false) {
     .click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 }
+test("registration and email password reset work through the sign-in dialog", async ({
+  page,
+}) => {
+  const email = `recovery-${randomUUID().slice(0, 8)}@example.test`;
+  const password = "SummerHills!2031";
+  await page.goto("/");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByRole("button", { name: "New here? Create an account" })
+    .click();
+  await dialog.getByLabel("Display name").fill("Recovery test");
+  await dialog.getByLabel("Email", { exact: true }).fill(email);
+  await dialog.getByLabel("Password", { exact: true }).fill("weak");
+  await dialog.getByRole("button", { name: "Create account" }).click();
+  await expect(dialog.getByRole("status")).toContainText(
+    "Use 12–128 characters",
+  );
+  await dialog.getByLabel("Password", { exact: true }).fill(password);
+  await dialog.getByRole("button", { name: "Create account" }).click();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await dialog.getByRole("button", { name: "Forgot password?" }).click();
+  await dialog.getByLabel("Email", { exact: true }).fill(email);
+  await dialog.getByRole("button", { name: "Send reset code" }).click();
+  await expect(
+    dialog.getByRole("heading", { name: "Reset your password" }),
+  ).toBeVisible();
+
+  const mailbox = process.env.RESONANCE_E2E_MAILBOX!;
+  let code: string | undefined;
+  await expect
+    .poll(async () => {
+      const names = await readdir(mailbox).catch(() => []);
+      for (const name of names) {
+        const message = await readFile(path.join(mailbox, name), "utf8");
+        if (message.includes("To: " + email))
+          code = message.match(/Your code is ([0-9]{6})/)?.[1] ?? code;
+      }
+      return code ?? "";
+    })
+    .toMatch(/^\d{6}$/);
+  await dialog.getByLabel("Reset code").fill(code!);
+  const newPassword = "NorthernLake!2036";
+  await dialog.getByLabel("New password", { exact: true }).fill(newPassword);
+  await dialog.getByRole("button", { name: "Reset password" }).click();
+  await expect(dialog.getByRole("status")).toContainText("Password updated");
+  await dialog.getByLabel("Password", { exact: true }).fill(newPassword);
+  await dialog.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+});
 test("discovery and login meet automated WCAG checks and modal keyboard behavior", async ({
   page,
 }) => {

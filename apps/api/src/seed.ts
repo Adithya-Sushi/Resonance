@@ -28,6 +28,7 @@ try {
       "sync_outbox",
       "app_state",
       "auth_sessions",
+      "auth_mail",
       "import_jobs",
     ])
       await collection(name).deleteMany({}, { session: s });

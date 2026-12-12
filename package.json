@@ -12,7 +12,7 @@
     "build": "npm run typecheck && npm run build -w @resonance/web",
     "typecheck": "tsc --noEmit && npm run typecheck -w @resonance/web",
     "test": "vitest run",
-    "test:integration": "INTEGRATION=1 vitest run tests/integration.test.ts tests/queries.integration.test.ts tests/catalog-refresh.integration.test.ts tests/catalog-expansion.integration.test.ts tests/catalog-analytics.integration.test.ts",
+    "test:integration": "INTEGRATION=1 vitest run tests/integration.test.ts tests/queries.integration.test.ts tests/catalog-refresh.integration.test.ts tests/catalog-expansion.integration.test.ts tests/catalog-analytics.integration.test.ts tests/password-auth.integration.test.ts",
     "test:e2e": "playwright test",
     "seed": "tsx apps/api/src/seed.ts",
     "fixtures": "tsx apps/api/src/seed.ts --fixtures",

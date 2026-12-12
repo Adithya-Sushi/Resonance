@@ -26,6 +26,14 @@ Open **http://127.0.0.1:5173**. The API runs on port 4000; Neo4j Browser is at h
 
 Catalog views, playlists, recommendations, listening reports, history, and graph projections include only songs in the current active, non-fixture catalog. Playlist counts and durations exclude unavailable entries while preserving repeated active songs. Direct links and playback requests cannot retrieve retired songs. Player queues revalidate on Play and every ten seconds while populated. Retired or missing songs do not contribute to rankings or totals; stale graph statistics stay hidden until refreshed. Historical records remain stored, and demo sessions for active songs still contribute to reports.
 
+## Account security
+
+Use **Sign in → Create an account** to register or **Sign in → Forgot password?** to request a reset code. Passwords need 12–128 characters with uppercase and lowercase letters, a digit, and a special character. Whitespace and the part of the email before `@` are disallowed. Passwords expire 90 days after they were set. Older accounts use their creation date for the first expiry. A reset ends existing sessions and rejects the five most recent passwords, including the current password.
+
+Three consecutive incorrect passwords lock sign-in until midnight in `AUTH_TIME_ZONE` (defaults to `Asia/Kolkata`). Successful sign-in clears the failed-attempt count. The app generates an email for every unsuccessful sign-in on an existing account, including attempts during a lockout. A reset does not end a lockout early. Reset codes are single-use, expire after 10 minutes, and allow five incorrect guesses.
+
+For local development, open the generated `.eml` files in `tmp/auth-mail/`. To deliver email to real inboxes, set `SMTP_URL` to your provider's SMTP connection URL and `AUTH_MAIL_FROM` to its verified sender, then restart the API. With the local mailbox available, seeded `@resonance.local` accounts continue to use it. An API started in production mode requires SMTP or an explicit `AUTH_MAIL_DIR`. Keep `SESSION_SECRET` private, as it is used for sessions and reset codes. [Nodemailer SMTP configuration](https://nodemailer.com/smtp)
+
 ## Automated music importing
 
 1. In Google Cloud Console, enable **YouTube Data API v3** and create an API key restricted to this API.

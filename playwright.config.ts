@@ -1,4 +1,11 @@
 import { defineConfig, devices } from "@playwright/test";
+import path from "node:path";
+const runId = Date.now();
+const mailbox = (process.env.RESONANCE_E2E_MAILBOX ??= path.resolve(
+  "tmp",
+  "e2e-auth-mail",
+  String(runId),
+));
 export default defineConfig({
   testDir: "tests/browser",
   fullyParallel: false,
@@ -26,7 +33,8 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: `MONGO_DB=resonance_e2e_${Date.now()} PORT=4001 node --import tsx scripts/e2e-server.ts`,
+      command: `MONGO_DB=resonance_e2e_${runId} PORT=4001 node --import tsx scripts/e2e-server.ts`,
+      env: { AUTH_MAIL_DIR: mailbox, SMTP_URL: "" },
       url: "http://127.0.0.1:4001/api/v1/health",
       reuseExistingServer: false,
     },

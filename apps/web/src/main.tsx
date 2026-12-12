@@ -6,6 +6,7 @@ import React, {
   useRef,
   createContext,
   useContext,
+  type FormEvent,
   type ReactNode,
 } from "react";
 import { createRoot } from "react-dom/client";
@@ -51,8 +52,13 @@ import {
   Database,
   ShieldCheck,
 } from "lucide-react";
-import { type Song, type User } from "@resonance/shared";
-import { api, client, useApi, refresh } from "./api";
+import {
+  passwordProblems,
+  passwordRequirements,
+  type Song,
+  type User,
+} from "@resonance/shared";
+import { api, ApiError, client, useApi, refresh } from "./api";
 import {
   PlayerProvider,
   PlayerRail,
@@ -1116,10 +1122,98 @@ function Modal({
     </section>
   );
 }
+const authForms = {
+  login: {
+    title: "Back to your rhythm.",
+    description: "Sign in to pick up where you left off.",
+    action: "Sign in",
+    path: "/auth/login",
+  },
+  register: {
+    title: "Find your people. And your music.",
+    description: "Create your free Resonance account.",
+    action: "Create account",
+    path: "/auth/register",
+  },
+  forgot: {
+    title: "Forgot your password?",
+    description: "Enter your account email to request a reset code.",
+    action: "Send reset code",
+    path: "/auth/forgot-password",
+  },
+  reset: {
+    title: "Reset your password",
+    description:
+      "If the email belongs to an account, a six-digit code will arrive shortly. The code expires after 10 minutes.",
+    action: "Reset password",
+    path: "/auth/reset-password",
+  },
+};
+
 function AuthModal({ close }: { close: () => void }) {
-  const [mode, setMode] = useState("login"),
-    [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<keyof typeof authForms>("login");
+  const [email, setEmail] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const form = authForms[mode];
+  const settingPassword = mode === "register" || mode === "reset";
+
+  function changeMode(next: keyof typeof authForms, message = "") {
+    setMode(next);
+    setError("");
+    setNotice(message);
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const password = String(fields.get("password") ?? "");
+    setError("");
+    setNotice("");
+    if (settingPassword) {
+      const problems = passwordProblems(password, email);
+      if (problems.length) {
+        setError(problems.join(" "));
+        return;
+      }
+    }
+    setBusy(true);
+    try {
+      await api(form.path, "POST", {
+        email,
+        ...(mode !== "forgot" ? { password } : {}),
+        ...(mode === "register" ? { displayName: fields.get("name") } : {}),
+        ...(mode === "reset" ? { code: fields.get("code") } : {}),
+      });
+      if (mode === "forgot") {
+        changeMode("reset");
+      } else if (mode === "reset") {
+        changeMode(
+          "login",
+          "Password updated. Sign in with your new password.",
+        );
+      } else {
+        client.removeQueries({
+          predicate: (q) => q.queryKey[0] !== "/auth/me",
+        });
+        await refresh();
+        close();
+      }
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "PASSWORD_EXPIRED")
+        changeMode("forgot", error.message);
+      else
+        setError(
+          error instanceof Error
+            ? error.message
+            : "Request failed. Please try again.",
+        );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="modal-backdrop">
       <Modal close={close} titleId="auth-title">
@@ -1127,39 +1221,9 @@ function AuthModal({ close }: { close: () => void }) {
           <X />
         </button>
         <AudioLines className="lime" size={36} />
-        <h2 id="auth-title">
-          {mode === "login"
-            ? "Back to your rhythm."
-            : "Find your people. And your music."}
-        </h2>
-        <p>
-          {mode === "login"
-            ? "Sign in to pick up where you left off."
-            : "Create your free Resonance account."}
-        </p>
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setBusy(true);
-            const f = new FormData(e.currentTarget);
-            try {
-              await api("/auth/" + mode, "POST", {
-                email: f.get("email"),
-                password: f.get("password"),
-                ...(mode === "register" ? { displayName: f.get("name") } : {}),
-              });
-              client.removeQueries({
-                predicate: (q) => q.queryKey[0] !== "/auth/me",
-              });
-              await refresh();
-              close();
-            } catch (e) {
-              setError((e as Error).message);
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
+        <h2 id="auth-title">{form.title}</h2>
+        <p>{form.description}</p>
+        <form key={mode} onSubmit={submit}>
           {mode === "register" && (
             <label>
               Display name
@@ -1168,46 +1232,103 @@ function AuthModal({ close }: { close: () => void }) {
           )}
           <label>
             Email
-            <input required name="email" type="email" autoComplete="email" />
-          </label>
-          <label>
-            Password
             <input
               required
-              minLength={12}
-              name="password"
-              type="password"
-              autoComplete={
-                mode === "login" ? "current-password" : "new-password"
-              }
+              name="email"
+              type="email"
+              autoComplete="username"
+              value={email}
+              readOnly={mode === "reset" || busy}
+              onChange={(e) => setEmail(e.currentTarget.value)}
             />
           </label>
+          {mode === "reset" && (
+            <label>
+              Reset code
+              <input
+                required
+                name="code"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                pattern="[0-9]{6}"
+                maxLength={6}
+              />
+            </label>
+          )}
+          {mode !== "forgot" && (
+            <div className="auth-password">
+              <label>
+                {mode === "reset" ? "New password" : "Password"}
+                <input
+                  required
+                  name="password"
+                  type="password"
+                  autoComplete={
+                    settingPassword ? "new-password" : "current-password"
+                  }
+                  aria-describedby={
+                    settingPassword ? "password-requirements" : undefined
+                  }
+                />
+              </label>
+              {settingPassword && (
+                <span id="password-requirements">{passwordRequirements}</span>
+              )}
+            </div>
+          )}
+          {notice && <Message>{notice}</Message>}
           {error && <Message>{error}</Message>}
           <button className="button primary full" disabled={busy}>
-            {busy
-              ? "One moment…"
-              : mode === "login"
-                ? "Sign in"
-                : "Create account"}
+            {busy ? "One moment…" : form.action}
             <ArrowRight size={16} />
           </button>
         </form>
-        <button
-          className="text-button"
-          onClick={() => {
-            setMode(mode === "login" ? "register" : "login");
-            setError("");
-          }}
-        >
-          {mode === "login"
-            ? "New here? Create an account"
-            : "Already a listener? Sign in"}
-        </button>
-        <div className="demo-hint">
-          Local demo: listener@resonance.local
-          <br />
-          Password: ResonanceDemo!2026
+        <div className="auth-actions">
+          {mode === "login" ? (
+            <>
+              <button
+                className="text-button"
+                disabled={busy}
+                onClick={() => changeMode("forgot")}
+              >
+                Forgot password?
+              </button>
+              <button
+                className="text-button"
+                disabled={busy}
+                onClick={() => changeMode("register")}
+              >
+                New here? Create an account
+              </button>
+            </>
+          ) : (
+            <>
+              {mode === "reset" && (
+                <button
+                  className="text-button"
+                  disabled={busy}
+                  onClick={() => changeMode("forgot")}
+                >
+                  Request another code
+                </button>
+              )}
+              <button
+                className="text-button"
+                disabled={busy}
+                onClick={() => changeMode("login")}
+              >
+                Back to sign in
+              </button>
+            </>
+          )}
         </div>
+        {mode === "login" && (
+          <div className="demo-hint">
+            Local demo: listener@resonance.local
+            <br />
+            Password: ResonanceDemo!2026
+          </div>
+        )}
       </Modal>
     </div>
   );

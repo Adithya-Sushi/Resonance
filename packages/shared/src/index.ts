@@ -2,15 +2,56 @@ import { z } from "zod";
 export const uuid = z.string().uuid();
 export const text = z.string().trim().min(1).max(200);
 export const status = z.enum(["active", "retired"]);
+const accountEmail = z.string().trim().email().max(254).toLowerCase();
 export const credentials = z.object({
-  email: z
-    .string()
-    .email()
-    .max(254)
-    .transform((x) => x.trim().toLowerCase()),
-  password: z.string().min(12).max(128),
+  email: accountEmail,
+  password: z.string(),
 });
-export const register = credentials.extend({ displayName: text.max(80) });
+
+export const passwordRequirements =
+  "Use 12–128 characters, including an uppercase letter, a lowercase letter, a digit, and a special character. Leave out whitespace and the part of your email before @.";
+
+export function passwordProblems(password: string, email: string) {
+  const username = email.trim().split("@", 1)[0].toLowerCase();
+  const length = Array.from(password).length;
+  const problems = [];
+  if (length < 12 || length > 128) problems.push("Use 12–128 characters.");
+  if (/\s/u.test(password))
+    problems.push("Remove spaces and other whitespace.");
+  if (!/\p{Lu}/u.test(password)) problems.push("Add an uppercase letter.");
+  if (!/\p{Ll}/u.test(password)) problems.push("Add a lowercase letter.");
+  if (!/\p{Nd}/u.test(password)) problems.push("Add a digit.");
+  if (!/[\p{P}\p{S}]/u.test(password))
+    problems.push("Add a special character.");
+  if (username && password.toLowerCase().includes(username))
+    problems.push("Leave out the part of your email before @.");
+  return problems;
+}
+
+function validatePassword(
+  input: { email: string; password: string },
+  ctx: z.RefinementCtx,
+) {
+  const problems = passwordProblems(input.password, input.email);
+  if (problems.length)
+    ctx.addIssue({
+      code: "custom",
+      path: ["password"],
+      message: problems.join(" "),
+    });
+}
+
+export const register = credentials
+  .extend({ displayName: text.max(80) })
+  .superRefine(validatePassword);
+export const forgotPassword = z.object({ email: accountEmail });
+export const resetPassword = credentials
+  .extend({
+    code: z
+      .string()
+      .regex(/^\d{6}$/, "Enter the six-digit code from your email."),
+  })
+  .superRefine(validatePassword);
 export const profile = z.object({
   displayName: text.max(80),
   country: z.string().max(80),
